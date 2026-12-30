@@ -39,6 +39,17 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_ACCESSTOKEN }}
 
+      # 上游 keking/kkfileview-base:5.0.0 在 Docker Hub 已不存在（404），改为自建基础镜像
+      - name: Build and push base image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/kkfileview-base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/kkfileview-base:5.0.0
+          cache-from: type=gha,scope=base
+          cache-to: type=gha,mode=max,scope=base
+
       - name: Derive image tags
         id: meta
         uses: docker/metadata-action@v5
@@ -56,10 +67,12 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          build-args: |
+            BASE_IMAGE=${{ secrets.DOCKERHUB_USERNAME }}/kkfileview-base:5.0.0
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
 
   release:
     name: Create GitHub Release
