@@ -1,0 +1,162 @@
+name: Release Docker Image
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Dockerfile 依赖 server/target/kkFileView-*.tar.gz，必须先执行 Maven 打包
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+
+      - name: Build distribution package
+        run: mvn -B package "-Dmaven.test.skip=true" --file pom.xml
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_ACCESSTOKEN }}
+
+      - name: Derive image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ vars.DOCKERHUB_USERNAME }}/kkfileview
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Create GitHub Release
+    needs: [docker]
+    if: ${{ github.ref_type == 'tag' }}
+    permissions:
+      contents: write          # 只给这个 job，不要放宽到 workflow 级
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，跳过创建（幂等，支持重跑）"
+            exit 0
+          fi
+          gh release create "$TAG" --title "$TAG" --generate-notes
+
+  # 一个 workflow 只能有这一个通知 job；所有发布 job（含 release）都汇总到这里
+  notify:
+    name: Notify workflow result
+    needs: [docker, release]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      # 汇总正文只算一次，各渠道共用
+      - name: Build result summary
+        id: summary
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          results = [info.get("result", "unknown") for info in needs.values()]
+          if "failure" in results:
+              overall = "failure"
+          elif "cancelled" in results:
+              overall = "cancelled"
+          else:
+              overall = "success"
+
+          lines = [
+              f"[{os.environ['REPO']}] {os.environ['REF']} - {overall}",
+              "",
+              f"Repository: {os.environ['REPO']}",
+              f"Ref: {os.environ['REF']}",
+              f"Commit: {os.environ['SHA']}",
+              "",
+              "Jobs:",
+          ]
+          lines += [f"- {job}: {info.get('result', 'unknown')}" for job, info in needs.items()]
+
+          print("text<<SUMMARY_EOF")
+          print("\n".join(lines))
+          print("SUMMARY_EOF")
+          PY
+
+      - name: Notify by Feishu
+        env:
+          FEISHU_WEB_HOOK: ${{ secrets.FEISHU_WEB_HOOK }}
+          FEISHU_SIGN: ${{ secrets.FEISHU_SIGN }}
+          SUMMARY: ${{ steps.summary.outputs.text }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
+
+          timestamp = str(int(time.time()))
+          string_to_sign = f"{timestamp}\n{os.environ['FEISHU_SIGN']}"
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode(), b"", hashlib.sha256).digest()
+          ).decode()
+
+          request = urllib.request.Request(
+              os.environ["FEISHU_WEB_HOOK"],
+              data=json.dumps({
+                  "timestamp": timestamp,
+                  "sign": sign,
+                  "msg_type": "text",
+                  "content": {"text": os.environ["SUMMARY"]},
+              }).encode(),
+              headers={"Content-Type": "application/json"},
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  status, body = response.status, response.read().decode()
+          except urllib.error.HTTPError as error:
+              status, body = error.code, error.read().decode()
+
+          print(f"HTTP {status}: {body}")
+          code = json.loads(body).get("code")
+          if code != 0:
+              sys.exit(f"Feishu notify failed: code={code}, body={body}")
+          PY
