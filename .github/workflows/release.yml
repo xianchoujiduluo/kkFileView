@@ -10,9 +10,44 @@ permissions:
   contents: read
 
 jobs:
+  # 上游 keking/kkfileview-base:5.0.0 在 Docker Hub 已不存在（404），改为自建基础镜像
+  base:
+    name: Build and push base image
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_ACCESSTOKEN }}
+
+      - name: Build and push base image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/kkfileview-base
+          platforms: linux/amd64
+          push: true
+          # 海外 runner 直连 Ubuntu 官方源，避开国内镜像源拖慢
+          build-args: |
+            APT_MIRROR=
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/kkfileview-base:5.0.0
+          cache-from: type=gha,scope=base
+          cache-to: type=gha,mode=max,scope=base
+
   docker:
     name: Build and push image
+    needs: [base]
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -38,17 +73,6 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_ACCESSTOKEN }}
-
-      # 上游 keking/kkfileview-base:5.0.0 在 Docker Hub 已不存在（404），改为自建基础镜像
-      - name: Build and push base image
-        uses: docker/build-push-action@v6
-        with:
-          context: docker/kkfileview-base
-          platforms: linux/amd64
-          push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/kkfileview-base:5.0.0
-          cache-from: type=gha,scope=base
-          cache-to: type=gha,mode=max,scope=base
 
       - name: Derive image tags
         id: meta
@@ -96,7 +120,7 @@ jobs:
   # 一个 workflow 只能有这一个通知 job；所有发布 job（含 release）都汇总到这里
   notify:
     name: Notify workflow result
-    needs: [docker, release]
+    needs: [base, docker, release]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
